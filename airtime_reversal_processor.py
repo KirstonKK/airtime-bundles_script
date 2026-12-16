@@ -376,14 +376,15 @@ def sort_expresspay_files_by_date(file_list):
     return [f for _, f in dated_files]
 
 
-def process_single_extract(expresspay_file, pay_pen_df):
+def process_single_extract(expresspay_file, pay_pen_df, expresspay_df=None):
     """Process a single ExpressPay extract file and return matched transactions."""
     basename = os.path.basename(expresspay_file)
     print(f"\n{'─' * 60}")
     print(f"Processing: {basename}")
     print(f"{'─' * 60}")
 
-    expresspay_df = load_expresspay_extract(expresspay_file)
+    if expresspay_df is None:
+        expresspay_df = load_expresspay_extract(expresspay_file)
     failed_df = filter_failed_transactions(expresspay_df)
 
     print(f"  Summary: {len(expresspay_df)} total | "
@@ -404,7 +405,99 @@ def process_single_extract(expresspay_file, pay_pen_df):
     return matched_df
 
 
-def save_daily_stats(script_dir, expresspay_df, failed_df, total_reversals, total_amount, bp_export_failures=0):
+def _pct(part, whole):
+    """Percentage rounded to 2dp; 0 when the base is empty."""
+    return round(part / whole * 100, 2) if whole > 0 else 0
+
+
+def compute_transaction_totals(extract_df, bp_df):
+    """
+    Unique transaction totals for FNB (extract), ExpressPay (export) and the combined view.
+
+    The extract TRACE_ID and the export client_ref are the same transaction reference.
+      - FNB extract: RETRY_LIMIT_REACHED rows are duplicates and are dropped; a reference
+        that ever succeeded counts as successful.
+      - ExpressPay export: DEBIT rows only (the CREDIT row is the commission leg of the same
+        transaction), de-duplicated on client_ref. Covers the full day by timestamp.
+      - Combined: de-duplicated union of both files. A transaction present in only one file
+        is still counted. If the files disagree on the outcome the export wins, because the
+        FNB recon file is cut off at EOD.
+    """
+    ext = extract_df[extract_df['RESULT_MSG'] != 'RETRY_LIMIT_REACHED'].copy()
+    ext['_ref'] = ext['TRACE_ID'].astype(str).str.strip().str.lower()
+    ext['_ok'] = ext['RESULT_MSG'] == 'Success'
+    ext_status = ext.groupby('_ref')['_ok'].max().astype(bool).to_dict()
+
+    bp_status = {}
+    if bp_df is not None and not bp_df.empty:
+        bp = bp_df.dropna(subset=['client_ref']).copy()
+        bp['_ref'] = bp['client_ref'].astype(str).str.strip().str.lower()
+        bp['_ok'] = bp['status'] == 'Successful'
+        bp_status = bp.groupby('_ref')['_ok'].max().astype(bool).to_dict()
+
+    shared = set(ext_status) & set(bp_status)
+    combined = {**ext_status, **bp_status}
+
+    fnb_success = sum(1 for v in ext_status.values() if v)
+    ep_success = sum(1 for v in bp_status.values() if v)
+    comb_success = sum(1 for v in combined.values() if v)
+
+    return {
+        'fnb_total': len(ext_status),
+        'fnb_success': fnb_success,
+        'fnb_failed': len(ext_status) - fnb_success,
+        'ep_total': len(bp_status),
+        'ep_success': ep_success,
+        'ep_failed': len(bp_status) - ep_success,
+        'combined_total': len(combined),
+        'combined_success': comb_success,
+        'combined_failed': len(combined) - comb_success,
+        'overlap': len(shared),
+        'export_only': len(set(bp_status) - set(ext_status)),
+        'extract_only': len(set(ext_status) - set(bp_status)),
+        'conflicts': sum(1 for k in shared if ext_status[k] != bp_status[k]),
+    }
+
+
+def entry_metrics(entry):
+    """
+    FNB / ExpressPay / Combined figures for a saved stats entry.
+    Entries saved before metrics_version 2 are derived the way they were originally reported.
+    """
+    fnb_success = int(entry.get('successful', 0))
+    fnb_failed = int(entry.get('total_failed', 0))
+    fnb_total = int(entry.get('total_transactions', fnb_success + fnb_failed))
+    if entry.get('metrics_version', 1) >= 2:
+        ep_total = int(entry['expresspay_total_transactions'])
+        ep_success = int(entry['expresspay_successful'])
+        ep_failed = int(entry['expresspay_failed'])
+        comb_success = int(entry['combined_successful'])
+        comb_failed = int(entry['combined_failed'])
+    else:
+        ep_success = int(entry.get('expresspay_successful', fnb_success))
+        ep_failed = int(entry.get('expresspay_failures', entry.get('expresspay_failed', 0)))
+        ep_total = ep_success + ep_failed
+        comb_success = fnb_success
+        comb_failed = fnb_failed + ep_failed
+    comb_total = comb_success + comb_failed
+    return {
+        'fnb_total': fnb_total, 'fnb_success': fnb_success, 'fnb_failed': fnb_failed,
+        'fnb_rate': _pct(fnb_failed, fnb_total),
+        'ep_total': ep_total, 'ep_success': ep_success, 'ep_failed': ep_failed,
+        'ep_rate': _pct(ep_failed, ep_total),
+        'comb_total': comb_total, 'comb_success': comb_success, 'comb_failed': comb_failed,
+        'comb_rate': _pct(comb_failed, comb_total),
+    }
+
+
+def save_daily_stats(
+    script_dir,
+    expresspay_df,
+    failed_df,
+    total_reversals,
+    total_amount,
+    totals,
+):
     """Save today's processing stats to a persistent JSON log."""
     dashboard_dir = os.path.join(script_dir, 'dashboard')
     if not os.path.exists(dashboard_dir):
@@ -425,20 +518,38 @@ def save_daily_stats(script_dir, expresspay_df, failed_df, total_reversals, tota
     for ftype in ['FULFILMENT_TIMEOUT', 'Third party Timeout', 'Invalid Request', 'Insufficient Funds', 'Transaction failed', 'Transaction Pending']:
         failure_counts[ftype] = int(len(failed_df[failed_df['RESULT_MSG'] == ftype]))
 
-    total_txns = int(len(expresspay_df))
-    total_success = int(len(expresspay_df[expresspay_df['RESULT_MSG'] == 'Success']))
-    total_failed = int(len(failed_df))
     retry_count = int(len(expresspay_df[expresspay_df['RESULT_MSG'] == 'RETRY_LIMIT_REACHED']))
+    fnb_failure_rate = _pct(totals['fnb_failed'], totals['fnb_total'])
+    expresspay_failure_rate = _pct(totals['ep_failed'], totals['ep_total'])
+    combined_failure_rate = _pct(totals['combined_failed'], totals['combined_total'])
 
     entry = {
         'date': today,
-        'total_transactions': total_txns,
-        'successful': total_success,
-        'total_failed': total_failed,
-        'failure_rate': round((total_failed / total_txns * 100) if total_txns > 0 else 0, 2),
+        'month': today[:7],
+        'metrics_version': 2,
+        # FNB recon extract (unique, retry rows excluded)
+        'total_transactions': totals['fnb_total'],
+        'successful': totals['fnb_success'],
+        'total_failed': totals['fnb_failed'],
+        'failure_rate': fnb_failure_rate,
+        'fnb_failure_rate': fnb_failure_rate,
+        # ExpressPay export (unique DEBIT rows)
+        'expresspay_total_transactions': totals['ep_total'],
+        'expresspay_successful': totals['ep_success'],
+        'expresspay_failed': totals['ep_failed'],
+        'expresspay_failures': totals['ep_failed'],
+        'expresspay_failure_rate': expresspay_failure_rate,
+        # Combined (de-duplicated union of both files)
+        'combined_total_transactions': totals['combined_total'],
+        'combined_successful': totals['combined_success'],
+        'combined_failed': totals['combined_failed'],
+        'combined_failure_rate': combined_failure_rate,
+        'overlap_transactions': totals['overlap'],
+        'export_only_transactions': totals['export_only'],
+        'extract_only_transactions': totals['extract_only'],
+        'status_conflicts': totals['conflicts'],
         'failure_types': failure_counts,
         'retry_excluded': retry_count,
-        'expresspay_failures': int(bp_export_failures),
         'reversals_generated': int(total_reversals),
         'reversal_amount': round(float(total_amount), 2)
     }
@@ -486,20 +597,25 @@ def build_dashboard(script_dir, stats_log):
     ws.sheet_properties.tabColor = "1F4E79"
 
     # Title
-    ws.merge_cells('A1:M1')
+    ws.merge_cells('A1:U1')
     title_cell = ws.cell(row=1, column=1, value="Airtime & Bundles Reversal Dashboard")
     title_cell.font = TITLE_FONT
     title_cell.alignment = Alignment(horizontal='center', vertical='center')
     ws.row_dimensions[1].height = 30
 
-    ws.merge_cells('A2:M2')
+    ws.merge_cells('A2:U2')
     ws.cell(row=2, column=1, value=f"Last updated: {datetime.now().strftime('%d %b %Y %H:%M')}").font = Font(italic=True, color="808080")
     ws.cell(row=2, column=1).alignment = Alignment(horizontal='center')
 
+    ws.freeze_panes = 'A5'
+
     # Headers (row 4)
     headers = [
-        "Date", "Total Txns", "Successful", "Failed",
-        "Failure Rate %", "Fulfilment Timeout", "3rd Party Timeout",
+        "Date",
+        "FNB Total Txns", "FNB Successful", "FNB Failed", "FNB Failure Rate %",
+        "ExpressPay Total Txns", "ExpressPay Successful", "ExpressPay Failed", "ExpressPay Failure Rate %",
+        "Combined Total Txns", "Combined Successful", "Combined Failed", "Combined Failure Rate %",
+        "Fulfilment Timeout", "3rd Party Timeout",
         "Invalid Request", "Insufficient Funds", "Transaction Failed", "Transaction Pending", "Reversals", "Reversal Amount (GHS)"
     ]
     for col_idx, header in enumerate(headers, 1):
@@ -512,12 +628,25 @@ def build_dashboard(script_dir, stats_log):
     # Data rows
     for row_idx, entry in enumerate(stats_log, 5):
         ft = entry.get('failure_types', {})
+        m = entry_metrics(entry)
+        try:
+            display_date = datetime.strptime(entry.get('date', ''), '%Y-%m-%d')
+        except Exception:
+            display_date = entry.get('date', '')
         values = [
-            entry['date'],
-            entry['total_transactions'],
-            entry['successful'],
-            entry['total_failed'],
-            entry['failure_rate'],
+            display_date,
+            m['fnb_total'],
+            m['fnb_success'],
+            m['fnb_failed'],
+            m['fnb_rate'],
+            m['ep_total'],
+            m['ep_success'],
+            m['ep_failed'],
+            m['ep_rate'],
+            m['comb_total'],
+            m['comb_success'],
+            m['comb_failed'],
+            m['comb_rate'],
             ft.get('FULFILMENT_TIMEOUT', 0),
             ft.get('Third party Timeout', 0),
             ft.get('Invalid Request', 0),
@@ -534,15 +663,19 @@ def build_dashboard(script_dir, stats_log):
             if (row_idx - 5) % 2 == 1:
                 cell.fill = ALT_FILL
             # Format percentage
-            if col_idx == 5:
+            if col_idx in (5, 9, 13):
                 cell.number_format = '0.00"%"'
             # Format currency
-            if col_idx == 13:
+            if col_idx == 21:
                 cell.number_format = '#,##0.00'
+            if col_idx == 1 and hasattr(cell.value, 'strftime'):
+                cell.number_format = 'dd mmm yyyy'
 
-    col_widths = [14, 12, 12, 10, 14, 18, 18, 16, 18, 18, 18, 12, 22]
+    col_widths = [14, 14, 14, 12, 16, 18, 18, 16, 20, 18, 18, 16, 18, 18, 18, 16, 18, 18, 18, 12, 22]
     for i, w in enumerate(col_widths):
         ws.column_dimensions[get_column_letter(i + 1)].width = w
+
+    ws.auto_filter.ref = f"A4:U{4 + len(stats_log)}"
 
     data_end_row = 4 + len(stats_log)
 
@@ -572,14 +705,15 @@ def build_dashboard(script_dir, stats_log):
                 week_start = dt - timedelta(days=dt.weekday())  # Monday
                 key = week_start.strftime('%m/%d')
                 if key not in weeks:
-                    weeks[key] = {'total_transactions': 0, 'successful': 0,
-                                  'total_failed': 0, 'reversals_generated': 0,
+                    weeks[key] = {'fnb_total': 0, 'fnb_success': 0, 'fnb_failed': 0,
+                                  'ep_total': 0, 'ep_success': 0, 'ep_failed': 0,
+                                  'comb_total': 0, 'comb_success': 0, 'comb_failed': 0,
                                   'reversal_amount': 0.0, 'failure_types': {}}
                 w = weeks[key]
-                w['total_transactions'] += entry['total_transactions']
-                w['successful'] += entry['successful']
-                w['total_failed'] += entry['total_failed']
-                w['reversals_generated'] += entry['reversals_generated']
+                em = entry_metrics(entry)
+                for k in ('fnb_total', 'fnb_success', 'fnb_failed', 'ep_total', 'ep_success', 'ep_failed',
+                          'comb_total', 'comb_success', 'comb_failed'):
+                    w[k] += em[k]
                 w['reversal_amount'] += entry['reversal_amount']
                 for fk, fv in entry.get('failure_types', {}).items():
                     w['failure_types'][fk] = w['failure_types'].get(fk, 0) + fv
@@ -587,10 +721,13 @@ def build_dashboard(script_dir, stats_log):
             for label, w in weeks.items():
                 result.append({
                     'label': label,
-                    'successful': w['successful'],
-                    'total_failed': w['total_failed'],
-                    'failure_rate': round(w['total_failed'] / w['total_transactions'] * 100, 2)
-                                   if w['total_transactions'] > 0 else 0,
+                    'successful': w['fnb_success'],
+                    'total_failed': w['fnb_failed'],
+                    'expresspay_successful': w['ep_success'],
+                    'expresspay_failed': w['ep_failed'],
+                    'fnb_failure_rate': _pct(w['fnb_failed'], w['fnb_total']),
+                    'expresspay_failure_rate': _pct(w['ep_failed'], w['ep_total']),
+                    'combined_failure_rate': _pct(w['comb_failed'], w['comb_total']),
                     'reversal_amount': w['reversal_amount'],
                     'failure_types': w['failure_types'],
                 })
@@ -603,17 +740,26 @@ def build_dashboard(script_dir, stats_log):
             period_label = 'Weekly'
         else:
             labels = [e['date'][5:] for e in stats_log]  # MM-DD
-            chart_data = [
-                {'label': l, 'successful': e['successful'], 'total_failed': e['total_failed'],
-                 'failure_rate': e['failure_rate'], 'reversal_amount': e['reversal_amount'],
-                 'failure_types': e.get('failure_types', {})}
-                for l, e in zip(labels, stats_log)
-            ]
+            chart_data = []
+            for l, e in zip(labels, stats_log):
+                em = entry_metrics(e)
+                chart_data.append({
+                    'label': l, 'successful': em['fnb_success'], 'total_failed': em['fnb_failed'],
+                    'expresspay_successful': em['ep_success'],
+                    'expresspay_failed': em['ep_failed'],
+                    'fnb_failure_rate': em['fnb_rate'],
+                    'expresspay_failure_rate': em['ep_rate'],
+                    'combined_failure_rate': em['comb_rate'],
+                    'reversal_amount': e['reversal_amount'],
+                    'failure_types': e.get('failure_types', {}),
+                })
             period_label = 'Daily'
 
         successful = [d['successful'] for d in chart_data]
         failed = [d['total_failed'] for d in chart_data]
-        fail_rates = [d['failure_rate'] for d in chart_data]
+        expresspay_successful = [d.get('expresspay_successful', 0) for d in chart_data]
+        expresspay_failed = [d.get('expresspay_failed', 0) for d in chart_data]
+        fail_rates = [d.get('combined_failure_rate', 0) for d in chart_data]
         rev_amounts = [d['reversal_amount'] for d in chart_data]
 
         MAX_TICKS = 8  # never show more than 8 x-axis labels
@@ -666,7 +812,7 @@ def build_dashboard(script_dir, stats_log):
                 ax.bar(xr, counts, bottom=bottoms, label=fl, color=fc, edgecolor='white', linewidth=0.4)
                 bottoms = [b + c for b, c in zip(bottoms, counts)]
         _set_xticks(ax)
-        ax.set_title(f'{period_label} Transaction Volume', fontsize=13, fontweight='bold', color='#1F4E79', pad=12)
+        ax.set_title(f'{period_label} FNB Transaction Volume', fontsize=13, fontweight='bold', color='#1F4E79', pad=12)
         ax.set_ylabel('Count')
         ax.yaxis.set_major_locator(mticker.MaxNLocator(integer=True))
         ax.legend(frameon=False, loc='upper right', fontsize=8, ncol=2)
@@ -688,7 +834,7 @@ def build_dashboard(script_dir, stats_log):
                     textcoords='offset points', xytext=(6, 0), fontsize=9,
                     fontweight='bold', color=ORANGE, va='center')
         _set_xticks(ax)
-        ax.set_title(f'{period_label} Failure Rate Trend', fontsize=13, fontweight='bold', color='#1F4E79', pad=12)
+        ax.set_title(f'{period_label} Combined Failure Rate Trend', fontsize=13, fontweight='bold', color='#1F4E79', pad=12)
         ax.set_ylabel('Failure Rate (%)')
         ax.set_ylim(0, max(fail_rates) * 1.4 if fail_rates else 100)
         fig.tight_layout()
@@ -785,6 +931,7 @@ def build_dashboard(script_dir, stats_log):
 
     latest = stats_log[-1]
     ft = latest.get('failure_types', {})
+    lm = entry_metrics(latest)
 
     ws_snap.merge_cells('A1:H1')
     ws_snap.cell(row=1, column=1, value=f"Snapshot — {latest['date']}").font = TITLE_FONT
@@ -792,10 +939,18 @@ def build_dashboard(script_dir, stats_log):
     ws_snap.row_dimensions[1].height = 30
 
     kpi_cards = [
-        ("Total Transactions", latest['total_transactions'], "1F4E79"),
-        ("Successful", latest['successful'], "27AE60"),
-        ("Failed", latest['total_failed'], "E74C3C"),
-        ("Failure Rate", f"{latest['failure_rate']}%", "E67E22"),
+        ("FNB Total Txns", lm['fnb_total'], "1F4E79"),
+        ("FNB Successful", lm['fnb_success'], "27AE60"),
+        ("FNB Failed", lm['fnb_failed'], "E74C3C"),
+        ("ExpressPay Total Txns", lm['ep_total'], "2E86C1"),
+        ("ExpressPay Successful", lm['ep_success'], "27AE60"),
+        ("ExpressPay Failed", lm['ep_failed'], "C0392B"),
+        ("Combined Total Txns", lm['comb_total'], "7D3C98"),
+        ("Combined Successful", lm['comb_success'], "27AE60"),
+        ("Combined Failed", lm['comb_failed'], "C0392B"),
+        ("FNB Failure Rate", f"{lm['fnb_rate']}%", "E67E22"),
+        ("ExpressPay Failure Rate", f"{lm['ep_rate']}%", "AF601A"),
+        ("Combined Failure Rate", f"{lm['comb_rate']}%", "7D3C98"),
         ("Reversals Generated", latest['reversals_generated'], "2E75B6"),
         ("Reversal Amount", f"GHS {latest['reversal_amount']:,.2f}", "8E44AD"),
         ("Fulfilment Timeout", ft.get('FULFILMENT_TIMEOUT', 0), "3498DB"),
@@ -838,6 +993,179 @@ def build_dashboard(script_dir, stats_log):
         tmp_path = os.path.join(script_dir, tmp)
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def build_monthly_report(script_dir, stats_log, reference_date=None):
+    """Build the previous month's combined FNB and ExpressPay report from saved daily stats."""
+    if reference_date is None:
+        reference_date = datetime.now()
+
+    report_month_end = reference_date.replace(day=1) - timedelta(days=1)
+    report_month_key = report_month_end.strftime('%Y-%m')
+    report_label = report_month_end.strftime('%B %Y')
+
+    month_entries = [entry for entry in stats_log if entry.get('date', '').startswith(report_month_key)]
+    month_entries.sort(key=lambda x: x['date'])
+
+    if not month_entries:
+        print(f"\nNo dashboard stats found for {report_label} — skipping monthly report.")
+        return None
+
+    dashboard_dir = os.path.join(script_dir, 'dashboard')
+    if not os.path.exists(dashboard_dir):
+        os.makedirs(dashboard_dir)
+
+    report_path = os.path.join(dashboard_dir, f"Monthly_Report_{report_month_end.strftime('%Y_%m')}.xlsx")
+    print(f"\nBuilding monthly report: {report_path}")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = report_month_end.strftime('%b %Y')
+
+    HEADER_FILL = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    HEADER_FONT = Font(bold=True, color="FFFFFF", size=11)
+    TITLE_FONT = Font(bold=True, size=14, color="1F4E79")
+    THIN_BORDER = Border(
+        left=Side(style='thin', color='D9D9D9'),
+        right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='thin', color='D9D9D9'),
+        bottom=Side(style='thin', color='D9D9D9')
+    )
+    center = Alignment(horizontal='center', vertical='center')
+    ALT_FILL = PatternFill(start_color="F2F7FB", end_color="F2F7FB", fill_type="solid")
+
+    ws.merge_cells('A1:Q1')
+    title_cell = ws.cell(row=1, column=1, value=f"Monthly Combined Report — {report_label}")
+    title_cell.font = TITLE_FONT
+    title_cell.alignment = center
+
+    ws.merge_cells('A2:Q2')
+    subtitle_cell = ws.cell(
+        row=2,
+        column=1,
+        value="FNB figures come from the recon extract (retry rows excluded); ExpressPay figures come from the export (unique DEBIT rows); combined figures are the de-duplicated union of both files."
+    )
+    subtitle_cell.font = Font(italic=True, color="808080")
+    subtitle_cell.alignment = center
+
+    ws.freeze_panes = 'A5'
+
+    headers = [
+        "Date",
+        "FNB Total",
+        "FNB Successful",
+        "FNB Failed",
+        "FNB Failure Rate %",
+        "ExpressPay Total",
+        "ExpressPay Successful",
+        "ExpressPay Failed",
+        "ExpressPay Failure Rate %",
+        "Combined Total",
+        "Combined Successful",
+        "Combined Failed",
+        "Combined Failure Rate %",
+        "Reversals",
+        "Reversal Amount (GHS)",
+    ]
+    for col_idx, header in enumerate(headers, 1):
+        cell = ws.cell(row=4, column=col_idx, value=header)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = center
+        cell.border = THIN_BORDER
+
+    for row_idx, entry in enumerate(month_entries, 5):
+        m = entry_metrics(entry)
+
+        values = [
+            entry['date'],
+            m['fnb_total'],
+            m['fnb_success'],
+            m['fnb_failed'],
+            m['fnb_rate'],
+            m['ep_total'],
+            m['ep_success'],
+            m['ep_failed'],
+            m['ep_rate'],
+            m['comb_total'],
+            m['comb_success'],
+            m['comb_failed'],
+            m['comb_rate'],
+            int(entry.get('reversals_generated', 0)),
+            float(entry.get('reversal_amount', 0)),
+        ]
+
+        for col_idx, value in enumerate(values, 1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell.alignment = center
+            cell.border = THIN_BORDER
+            if (row_idx - 5) % 2 == 1:
+                cell.fill = ALT_FILL
+            if col_idx in (5, 9, 13):
+                cell.number_format = '0.00"%"'
+            if col_idx == 15:
+                cell.number_format = '#,##0.00'
+
+    total_row = 5 + len(month_entries)
+    metric_rows = [entry_metrics(e) for e in month_entries]
+    sums = {k: sum(r[k] for r in metric_rows) for k in (
+        'fnb_total', 'fnb_success', 'fnb_failed', 'ep_total', 'ep_success', 'ep_failed',
+        'comb_total', 'comb_success', 'comb_failed')}
+    reversals_total = sum(int(e.get('reversals_generated', 0)) for e in month_entries)
+    reversal_amount_total = sum(float(e.get('reversal_amount', 0)) for e in month_entries)
+
+    total_values = [
+        "TOTAL",
+        sums['fnb_total'],
+        sums['fnb_success'],
+        sums['fnb_failed'],
+        _pct(sums['fnb_failed'], sums['fnb_total']),
+        sums['ep_total'],
+        sums['ep_success'],
+        sums['ep_failed'],
+        _pct(sums['ep_failed'], sums['ep_total']),
+        sums['comb_total'],
+        sums['comb_success'],
+        sums['comb_failed'],
+        _pct(sums['comb_failed'], sums['comb_total']),
+        reversals_total,
+        reversal_amount_total,
+    ]
+    for col_idx, value in enumerate(total_values, 1):
+        cell = ws.cell(row=total_row, column=col_idx, value=value)
+        cell.font = Font(bold=True)
+        cell.alignment = center
+        cell.border = THIN_BORDER
+        cell.fill = PatternFill(start_color="EAF2F8", end_color="EAF2F8", fill_type="solid")
+        if col_idx in (5, 9, 13):
+            cell.number_format = '0.00"%"'
+        if col_idx == 15:
+            cell.number_format = '#,##0.00'
+
+    for col, width in {
+        'A': 14,
+        'B': 14,
+        'C': 16,
+        'D': 12,
+        'E': 16,
+        'F': 18,
+        'G': 20,
+        'H': 16,
+        'I': 20,
+        'J': 16,
+        'K': 18,
+        'L': 16,
+        'M': 18,
+        'N': 12,
+        'O': 20,
+    }.items():
+        ws.column_dimensions[col].width = width
+
+    ws.auto_filter.ref = f"A4:O{total_row}"
+
+    wb.save(report_path)
+    print(f"  Monthly report saved with {len(month_entries)} day(s) of data")
+    return report_path
 
 
 def main():
@@ -894,7 +1222,9 @@ def main():
     all_matched = []
     for filename in expresspay_files:
         filepath = os.path.join(input_dir, filename)
-        matched_df = process_single_extract(filepath, pay_pen_df)
+        expresspay_df = load_expresspay_extract(filepath)
+
+        matched_df = process_single_extract(filepath, pay_pen_df, expresspay_df=expresspay_df)
         if not matched_df.empty:
             all_matched.append(matched_df)
 
@@ -906,6 +1236,7 @@ def main():
 
     # ── Process BP Export files (vendor-side failures) ──
     bp_matched_df = pd.DataFrame()
+    bp_all_frames = []
     if bp_export_files:
         # Collect trace IDs already flagged from extract failures to avoid duplicates
         extract_trace_ids = set()
@@ -919,6 +1250,7 @@ def main():
             print(f"Processing ExpressPay: {bp_file}")
             print(f"{'─' * 60}")
             bp_df = load_bp_export(bp_path)
+            bp_all_frames.append(bp_df)
             bp_failed = filter_bp_export_failures(bp_df, existing_trace_ids=extract_trace_ids)
 
             if not bp_failed.empty:
@@ -975,15 +1307,33 @@ def main():
     # Rebuild combined failed for stats (unique truly-failed across all files)
     combined_failed = filter_failed_transactions(combined_expresspay)
 
+    # Unique transaction totals: FNB extract, ExpressPay export and the de-duplicated combined view
+    bp_all_df = pd.concat(bp_all_frames, ignore_index=True) if bp_all_frames else pd.DataFrame()
+    totals = compute_transaction_totals(combined_expresspay, bp_all_df)
+
     # Save stats and build dashboard
-    stats_log = save_daily_stats(script_dir, combined_expresspay, combined_failed, total_reversals, total_amount, bp_export_failures)
+    stats_log = save_daily_stats(
+        script_dir,
+        combined_expresspay,
+        combined_failed,
+        total_reversals,
+        total_amount,
+        totals,
+    )
     build_dashboard(script_dir, stats_log)
+
+    if datetime.now().day == 1:
+        build_monthly_report(script_dir, stats_log)
 
     # Print summary
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)
     print(f"Files processed:                  {len(expresspay_files)} extract + {len(bp_export_files)} ExpressPay")
+    print(f"FNB extract (unique):             {totals['fnb_total']} total | {totals['fnb_success']} successful | {totals['fnb_failed']} failed ({_pct(totals['fnb_failed'], totals['fnb_total'])}%)")
+    print(f"ExpressPay export (unique):       {totals['ep_total']} total | {totals['ep_success']} successful | {totals['ep_failed']} failed ({_pct(totals['ep_failed'], totals['ep_total'])}%)")
+    print(f"Combined (unique union):          {totals['combined_total']} total | {totals['combined_success']} successful | {totals['combined_failed']} failed ({_pct(totals['combined_failed'], totals['combined_total'])}%)")
+    print(f"  In both files: {totals['overlap']} | export only: {totals['export_only']} | extract only: {totals['extract_only']} | status conflicts: {totals['conflicts']}")
     print(f"Extract reversals:                {total_reversals - bp_export_failures}")
     print(f"ExpressPay reversals:             {bp_export_failures}")
     print(f"Total reversals generated:        {total_reversals}")
